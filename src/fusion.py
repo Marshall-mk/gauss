@@ -12,6 +12,7 @@ from time import perf_counter
 
 import nibabel as nib
 import numpy as np
+from utils.acquisition import slice_profile_factor, usable_slices
 from scipy import fft
 from scipy.ndimage import (
     affine_transform,
@@ -105,9 +106,9 @@ def sample_moving_stack(
     coverage = np.empty_like(out)
     batches = (numpy_coordinate_batches(maps, base, shape, axis, extent) if device == "cpu"
                else torch_coordinate_batches(maps, base, shape, axis, extent, device))
+    gapped = len(idx) != idx[-1] - idx[0] + 1
     for destination, coords in batches:
-        dist = np.minimum(coords[axis] - idx[0] + 0.5, idx[-1] + 0.5 - coords[axis])
-        w = np.clip(dist / 1.4, 0, 1)
+        w = slice_coverage(coords[axis], idx, gapped)
         for d in range(3):
             if d != axis:
                 w *= (coords[d] >= 0) & (coords[d] <= data.shape[d] - 1)
@@ -119,25 +120,44 @@ def sample_moving_stack(
     return out, coverage
 
 
-def project_stack(image, shape, affine, transport, poses=None, *, device="cpu"):
+def slice_coverage(position, idx, gapped):
+    """Taper the stack ends and withdraw support near missing planes."""
+    dist = np.minimum(position - idx[0] + 0.5, idx[-1] + 0.5 - position)
+    weight = np.clip(dist / 1.4, 0, 1)
+    if gapped:
+        # The taper is piecewise linear between half-slice positions. Build a
+        # short table instead of allocating nearest-index arrays for the volume.
+        samples = np.arange(2 * idx[0] - 2, 2 * idx[-1] + 3) / 2
+        upper = np.searchsorted(idx, samples)
+        before = idx[(upper - 1).clip(0, len(idx) - 1)]
+        after = idx[upper.clip(0, len(idx) - 1)]
+        nearest = np.minimum(abs(samples - before), abs(samples - after))
+        weight *= np.interp(position, samples, np.clip(2 * (1 - nearest), 0, 1))
+    return weight
+
+
+def project_stack(image, shape, affine, transport, poses=None, *, device="cpu",
+                  accepted_slices=None):
     """Return projected intensities and acquisition coverage on the output grid."""
     data = image.get_fdata(dtype=np.float32)
     transform = np.linalg.solve(image.affine, affine)
     axis = np.argmax(nib.affines.voxel_sizes(image.affine))
     # Work on full native planes, including acquired background. Extrapolate
     # the outer slice for block transforms; the coverage weights taper it out.
-    present = np.any(data != 0, axis=tuple(i for i in range(3) if i != axis))
-    idx = np.flatnonzero(present)
-    if len(idx) == 0 or np.any(np.diff(idx) != 1):
-        raise ValueError("Expected contiguous acquired slices")
+    idx = usable_slices(data, axis, accepted_slices)
+    if len(idx) == 0:
+        raise ValueError("Expected at least one usable slice")
+    gapped = len(idx) != idx[-1] - idx[0] + 1
     extent = data.shape[axis]
-    data = data.take(np.arange(extent).clip(idx[0], idx[-1]), axis=axis)
     sampling = transform.copy()
-    if transport:
+    subdivision = 5 if transport else 1
+    if transport or gapped:
         from .transport import interpolate
 
-        data = interpolate(data, axis, 5)
-        sampling[axis] *= 5
+        data = interpolate(data, axis, subdivision, idx)
+        sampling[axis] *= subdivision
+    else:
+        data = data.take(np.arange(extent).clip(idx[0], idx[-1]), axis=axis)
     if poses is not None:
         return sample_moving_stack(
             data,
@@ -146,7 +166,7 @@ def project_stack(image, shape, affine, transport, poses=None, *, device="cpu"):
             shape,
             axis,
             poses,
-            5 if transport else 1,
+            subdivision,
             extent,
             idx,
             device=device,
@@ -162,8 +182,7 @@ def project_stack(image, shape, affine, transport, poses=None, *, device="cpu"):
     axis_pos = transform[axis, 3]
     for i, grid in enumerate(np.ogrid[tuple(slice(n) for n in shape)]):
         axis_pos = axis_pos + transform[axis, i] * grid.astype(np.float32)
-    dist = np.minimum(axis_pos - idx[0] + 0.5, idx[-1] + 0.5 - axis_pos)
-    coverage = np.clip(dist / 1.4, 0, 1).astype(np.float32)
+    coverage = slice_coverage(axis_pos, idx, gapped).astype(np.float32)
     # All stacks have broad in-plane FOV here. Check each in-plane border.
     for j in range(3):
         if j != axis:
@@ -292,7 +311,8 @@ def initialize_volume(settings, *, keep_projections=False):
     core = tuple(slice(pad, pad + d) for d in shape)
     for s in manifest["stacks"]:
         img = nib.load(settings.case / s["path"])
-        v, w = project_stack(img, shape, aff, transport, poses.get(s["path"]), device=device)
+        v, w = project_stack(img, shape, aff, transport, poses.get(s["path"]), device=device,
+                             accepted_slices=s.get("usable_slices"))
         if projected is not None:
             projected.stacks[s["path"]] = (v, w)
         if blocks:
@@ -307,7 +327,8 @@ def initialize_volume(settings, *, keep_projections=False):
         # Cubic spline interpolation response along the coarse axis. At the
         # Nyquist transition smoothly suppress aliased interpolated frequencies.
         response = np.sinc(fn) ** 4 / ((2 + np.cos(2 * np.pi * fn)) / 3)
-        transfer = response * np.exp(-2 * np.pi**2 * (fn * settings.thickness / 2.35482) ** 2)
+        thickness = slice_profile_factor(s, settings.thickness)
+        transfer = response * np.exp(-2 * np.pi**2 * (fn * thickness / 2.35482) ** 2)
         reliability = np.exp(-np.minimum((fn / 0.48) ** 6, 60))
         if transport:
             # Treat inferred inter-slice detail as a low-weight prior only.
@@ -348,7 +369,8 @@ def registered_mean(case, stacks, shape, affine, poses, projected=None, device="
     for index, stack in enumerate(stacks):
         name = stack["path"]
         values, weights = project_stack(nib.load(case / name), shape, affine,
-                                        transport=False, poses=poses.get(name), device=device)
+                                        transport=False, poses=poses.get(name), device=device,
+                                        accepted_slices=stack.get("usable_slices"))
         if projected is not None:
             projected.stacks[name] = (values, weights)
         if index == 0:

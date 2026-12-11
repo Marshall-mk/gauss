@@ -22,6 +22,7 @@ from src.fusion import (
 )
 from src.refinement import refine_volume
 from src.registration import estimate_slice_poses
+from utils.acquisition import add_intersection_flags, stage_acquisitions
 from utils.prepare import correct_prepared_case_bias, prepare_native_stacks, restore_native_sampling
 
 DEFAULT_CONFIG = Path(__file__).with_name("reconstruction.yaml")
@@ -51,7 +52,10 @@ def apply_overrides(cfg, overrides):
         if isinstance(default, dict):
             raise ValueError(f"Use a dotted setting inside {key}, such as {key}.{next(iter(default))}")
         value = yaml.safe_load(raw_value)
-        if default is None:
+        if key.endswith(".slice_thickness_mm"):
+            if value is not None and type(value) not in (int, float):
+                raise ValueError(f"{key} expects a number in mm or null")
+        elif default is None:
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{key} expects a path or null")
         elif isinstance(default, float):
@@ -104,6 +108,8 @@ def main():
         help="Original stacks corresponding to an existing Hydra FOV prepared case",
     )
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--qc-only", action="store_true",
+                        help="Prepare stacks and write input QC without reconstructing")
     parser.add_argument(
         "--device", choices=("cpu", "cuda"),
         help="Device for pose estimation, projection coordinates and Fourier fusion",
@@ -132,7 +138,7 @@ def main():
         cfg["native_stacks"] = [str(path.expanduser().resolve()) for path in args.native_stacks]
     if args.reference_grid:
         cfg["reference_grid"] = str(args.reference_grid.expanduser().resolve())
-    for stage in ("bias_field", "rigid_registration", "slice_pose", "review"):
+    for stage in ("input_qc", "bias_field", "rigid_registration", "slice_pose", "review"):
         stage_cfg = cfg.setdefault(stage, {})
         if not isinstance(stage_cfg, dict) or not isinstance(
             stage_cfg.setdefault("enabled", stage != "bias_field"), bool
@@ -141,6 +147,9 @@ def main():
     rigid_cfg = cfg["rigid_registration"]
     slice_pose_cfg = cfg["slice_pose"]
     review_cfg = cfg["review"]
+    qc_cfg = cfg["input_qc"]
+    if args.qc_only:
+        qc_cfg["enabled"] = True
     bias_field = cfg["bias_field"]["enabled"]
     if slice_pose_cfg["enabled"]:
         defaults = dict(profile_factor=0.75, steps=100, lr=0.06, pose_penalty=0.00065)
@@ -198,7 +207,7 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         parser.error(f"Choose a new output directory ({out} already exists)")
-    if sampling == "continuous":
+    if sampling == "continuous" and not args.qc_only:
         try:
             load_kernel()
         except (OSError, RuntimeError) as exc:
@@ -245,16 +254,61 @@ def main():
         result.mkdir()
         if source_case is None:
             (case / "registration.json").rename(result / "registration.json")
+            registration = json.loads((result / "registration.json").read_text())
+            sources = {stack["prepared_stack"]: stack["source"] for stack in registration["stacks"]}
         else:
             rigid_cfg["enabled"] = False
+            original = raw.resolve() if raw else source_case
+            sources = {
+                s["path"]: original / (s["path"].replace("_orig", "") if raw else s["path"])
+                for s in manifest["stacks"]
+            }
+        try:
+            checked = work / "checked"
+            report = stage_acquisitions(case, checked, qc_cfg, {
+                "slice_pose": slice_pose_cfg.get("profile_factor", 0.75),
+                "fusion": fusion_cfg["thickness"],
+                "refinement": refinement_cfg["thickness"],
+            }, sources)
+            case = checked
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
         pose_path = None
         started = perf_counter()
         if slice_pose_cfg["enabled"]:
             pose_path = result / "poses.json"
             estimate_slice_poses(
-                SimpleNamespace(case=case, out=pose_path, device=device, **slice_pose_cfg)
+                SimpleNamespace(case=case, out=pose_path, device=device,
+                                report_slice_qc=qc_cfg["enabled"], **slice_pose_cfg)
             )
             print(f"Pose estimation ({device}): {perf_counter() - started:.1f}s", flush=True)
+        if qc_cfg["enabled"]:
+            if pose_path:
+                add_intersection_flags(report, json.loads(pose_path.read_text())["held_out_by_slice"])
+            (result / "input_qc.json").write_text(json.dumps(report, indent=2))
+            if review_cfg["enabled"]:
+                from utils.review import write_input_qc_review
+
+                write_input_qc_review(case, report, result / "input_qc.png")
+            print(f"Input QC: {out / 'input_qc.json'}", flush=True)
+
+        cfg.pop("brain_mask", None)
+        cfg.pop("case", None)
+        cfg.pop("raw", None)
+        cfg.update(
+            device=device,
+            out=str(out),
+            native_stacks=[] if source_case else [str(p) for p in paths],
+            reference_grid=str(reference) if reference else None,
+        )
+        if source_case:
+            cfg["case"] = str(source_case)
+            if raw:
+                cfg["raw"] = str(raw.resolve())
+        (result / "config_used.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+        if args.qc_only:
+            result.rename(out)
+            return
 
         # Refinement can reuse projected stacks when its guide uses the same
         # interpolation as the initializer.
@@ -303,6 +357,7 @@ def main():
                     write_review(
                         SimpleNamespace(
                             case=case,
+                            case_name=source_case.name if source_case else out.name,
                             methods=[f"Registered fit={review_source}"],
                             pose=pose_path,
                             pose_method=["Registered fit"],
@@ -313,20 +368,6 @@ def main():
                             out=result / f"review_{fraction}{suffix}.png",
                         )
                     )
-        cfg.pop("brain_mask", None)
-        cfg.pop("case", None)
-        cfg.pop("raw", None)
-        cfg.update(
-            device=device,
-            out=str(out),
-            native_stacks=[] if source_case else [str(p) for p in paths],
-            reference_grid=str(reference) if reference else None,
-        )
-        if source_case:
-            cfg["case"] = str(source_case)
-            if raw:
-                cfg["raw"] = str(raw.resolve())
-        (result / "config_used.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
         result.rename(out)
     print(f"Reconstruction after input preparation: {perf_counter() - started:.1f}s", flush=True)
     print(f"Reconstruction: {out}", flush=True)

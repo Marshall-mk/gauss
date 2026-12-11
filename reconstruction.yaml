@@ -9,6 +9,17 @@ output:
   save_initial: false     # true | false — save the fused volume used to initialize refinement
 bias_field:
   enabled: false          # true | false — correct smooth intensity shading in each native stack with N4
+input_qc:
+  enabled: true           # true | false — save acquisition checks and per-slice flags
+  axial:
+    slice_thickness_mm: null  # null | positive mm — use a sidecar or existing defaults when null
+    exclude_slices: []        # list of zero-based indices in the prepared native stack
+  coronal:
+    slice_thickness_mm: null  # null | positive mm — use a sidecar or existing defaults when null
+    exclude_slices: []        # list of zero-based indices in the prepared native stack
+  sagittal:
+    slice_thickness_mm: null  # null | positive mm — use a sidecar or existing defaults when null
+    exclude_slices: []        # list of zero-based indices in the prepared native stack
 rigid_registration:
   enabled: true          # true | false — estimate one rigid transform per stack or use the supplied affines
 slice_pose:

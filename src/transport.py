@@ -47,16 +47,34 @@ def flow(source, target):
     return disp
 
 
-def interpolate(data, axis, subdivision):
+def interpolate(data, axis, subdivision, valid=None):
     """Insert flow-interpolated planes while preserving the acquired planes."""
     planes = np.moveaxis(data, axis, 0)
+    if valid is None:
+        valid = np.arange(len(planes))
+    valid = np.asarray(valid)
     result = np.empty(
         ((len(planes) - 1) * subdivision + 1, *planes.shape[1:]), np.float32
     )
-    result[::subdivision] = planes
-    scale = max(np.percentile(planes[planes > 0], 98), 1e-6)
+    result[:valid[0] * subdivision] = planes[valid[0]]
+    result[valid[-1] * subdivision:] = planes[valid[-1]]
+    accepted = planes[valid[0]:valid[-1] + 1] if len(valid) == valid[-1] - valid[0] + 1 else planes[valid]
+    result[valid * subdivision] = accepted
+    positive = accepted[accepted > 0]
+    scale = max(np.percentile(positive, 98), 1e-6) if positive.size else 1.0
     xy = np.indices(planes.shape[1:], dtype="f")
-    for i, (a, b) in enumerate(zip(planes[:-1], planes[1:])):
+    for left, right in zip(valid[:-1], valid[1:]):
+        a, b = planes[left], planes[right]
+        width = (right - left) * subdivision
+        if right - left > 1:
+            # Use a smooth initializer across a gap. No optical flow is fitted
+            # across nonadjacent measurements.
+            for j in range(1, width):
+                fraction = j / width
+                result[left * subdivision + j] = (1 - fraction) * a + fraction * b
+            continue
+        if subdivision == 1:
+            continue
         f = flow(a / scale, b / scale)
         g = flow(b / scale, a / scale)
         # Warp both endpoints toward each intermediate plane before blending.
@@ -64,5 +82,5 @@ def interpolate(data, axis, subdivision):
             t = j / subdivision
             pa = map_coordinates(a, xy + t * f, order=1, mode="nearest")
             pb = map_coordinates(b, xy + (1 - t) * g, order=1, mode="nearest")
-            result[i * subdivision + j] = (1 - t) * pa + t * pb
+            result[left * subdivision + j] = (1 - t) * pa + t * pb
     return np.moveaxis(result, 0, axis)

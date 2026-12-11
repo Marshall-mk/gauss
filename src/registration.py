@@ -12,6 +12,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy.ndimage import gaussian_filter
+from utils.acquisition import slice_profile_factor, usable_slices
 
 
 def rotate(v, r):
@@ -41,18 +42,24 @@ class Intersections:
             # Keep the in-plane dimensions first for profile filtering and sampling.
             axes = [i for i in range(3) if i != axis] + [axis]
             vol = im.get_fdata(dtype="f").transpose(axes)
+            used = usable_slices(vol, 2, st.get("usable_slices"))
+            mask = np.zeros(vol.shape[2], dtype=bool)
+            mask[used] = True
             dirs = im.affine[:3, axes]
             spacing = np.linalg.norm(dirs, axis=0)
             mid = (np.array(vol.shape[:2]) - 1) / 2
             centre = im.affine[:3, 3] + dirs[:, :2] @ mid
             pivots = centre + np.arange(vol.shape[2])[:, None] * dirs[:, 2]
-            vol /= max(np.percentile(vol[vol > 0], 98), 1e-6)
+            signal = (vol > 0) & mask
+            vol /= max(np.percentile(vol[signal], 98), 1e-6)
             self.stacks.append(
                 dict(
                     name=st["path"],
                     vol=vol,
                     basis=(dirs / spacing).T.astype(np.float32),
                     sp=spacing,
+                    profile_factor=slice_profile_factor(st, profile_factor),
+                    used=torch.as_tensor(mask, device=device),
                     mid=tensor(mid),
                     p=tensor(pivots),
                 )
@@ -72,7 +79,7 @@ class Intersections:
             sig = (
                 abs(s["basis"][:2] @ normal)
                 * t["sp"][2]
-                * profile_factor
+                * t["profile_factor"]
                 / 2.35482
                 / s["sp"][:2]
             )
@@ -99,9 +106,8 @@ class Intersections:
         )
         return s["p"] + p[:, :3], basis
 
-    def objective(self, held):
-        """Measure intensity agreement along the current intersections."""
-        total = 0.0
+    def comparisons(self):
+        """Yield matched intersection profiles and their validity."""
         for (i, j), (si, sj, hold) in self.lines.items():
             pi, bi = self.geometry(i)
             pj, bj = self.geometry(j)
@@ -137,17 +143,44 @@ class Intersections:
                 v = F.grid_sample(self.profiles[k, l], grid, align_corners=True)[:, 0]
                 signals.append(v if k == i else v.transpose(0, 1))
             x, y = signals
-            valid = ((x > 0.06) & (y > 0.06)) & (hold if held else ~hold)[:, :, None]
+            used = self.stacks[i]["used"][si] & self.stacks[j]["used"][sj]
+            valid = ((x > 0.06) & (y > 0.06)) & used[:, :, None]
             # Remove the slow bias along a line before comparing structure.
             r = x - y
             smooth = F.avg_pool1d(
                 r.reshape(-1, 1, r.shape[-1]), 15, 1, 7, count_include_pad=False
             ).reshape_as(r)
             diff = r - 0.85 * smooth
-            total += (
-                torch.sqrt(diff.square() + 0.03**2) * valid
-            ).sum() / valid.sum().clamp_min(1)
+            yield i, j, hold, torch.sqrt(diff.square() + 0.03**2), valid
+
+    def objective(self, held):
+        """Measure intensity agreement along the current intersections."""
+        total = 0.0
+        for _, _, hold, error, valid in self.comparisons():
+            valid = valid & (hold if held else ~hold)[:, :, None]
+            total += (error * valid).sum() / valid.sum().clamp_min(1)
         return total
+
+    def held_out_by_slice(self):
+        """Summarize held-out disagreement and overlap for each native plane."""
+        sums = [p.new_zeros(len(p)) for p in self.params]
+        points = [torch.zeros(len(p), dtype=torch.int64, device=p.device) for p in self.params]
+        lines = [count.clone() for count in points]
+        for i, j, hold, error, valid in self.comparisons():
+            valid = valid & hold[:, :, None]
+            count = valid.sum(-1)
+            total = (error * valid).sum(-1)
+            for stack, axis in ((i, 1), (j, 0)):
+                sums[stack] += total.sum(axis)
+                points[stack] += count.sum(axis)
+                lines[stack] += (count > 0).sum(axis)
+        result = {}
+        for stack, total, count, line_count in zip(self.stacks, sums, points, lines):
+            result[stack["name"]] = [
+                dict(error=s / n if n >= 32 and l >= 2 else None, samples=n, lines=l)
+                for s, n, l in zip(total.tolist(), count.tolist(), line_count.tolist())
+            ]
+        return result
 
     def transforms(self):
         """Return one native-world to common-world affine per acquired slice."""
@@ -180,6 +213,7 @@ def estimate_slice_poses(settings):
         opt.step()
     with torch.no_grad():
         after = float(model.objective(True))
+        quality = model.held_out_by_slice() if getattr(settings, "report_slice_qc", False) else None
         print(
             "held-out intersection discrepancy",
             before,
@@ -189,8 +223,7 @@ def estimate_slice_poses(settings):
             flush=True,
         )
     settings.out.parent.mkdir(exist_ok=True, parents=True)
-    settings.out.write_text(
-        json.dumps(
-            dict(held_before=before, held_after=after, transforms=model.transforms())
-        )
-    )
+    result = dict(held_before=before, held_after=after, transforms=model.transforms())
+    if quality is not None:
+        result["held_out_by_slice"] = quality
+    settings.out.write_text(json.dumps(result))

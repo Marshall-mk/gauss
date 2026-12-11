@@ -16,6 +16,7 @@ from scipy.sparse import csr_matrix, vstack
 from scipy.sparse.linalg import LinearOperator, cg
 from . import continuous_gaussian
 from .fusion import RECONSTRUCTION_NAME, project_stack, save_lattice, save_reconstruction
+from utils.acquisition import slice_profile_factor, usable_slices
 
 
 def projector(vox, transform, axis, shape, thickness, profile="gaussian",
@@ -110,7 +111,8 @@ def refine_volume(settings, *, projections=None):
         transform = np.linalg.solve(aff, img.affine)
         axis = np.argmax(nib.affines.voxel_sizes(img.affine))
         in_plane = tuple(d for d in range(3) if d != axis)
-        present = np.flatnonzero(np.any(data != 0, axis=in_plane))
+        present = usable_slices(data, axis, st.get("usable_slices"))
+        thickness = slice_profile_factor(st, settings.thickness)
         pixels = np.indices(tuple(data.shape[d] for d in in_plane), dtype=np.int32)
         pixels = pixels.reshape(2, -1).T
         slice_maps = (np.linalg.inv(aff) @ np.asarray(poses[st["path"]]) @ img.affine
@@ -128,11 +130,11 @@ def refine_volume(settings, *, projections=None):
             vox = vox[keep]
             if exact:
                 precision, scale = continuous_gaussian.slab_geometry(
-                    aff, aff @ m, axis, settings.thickness, sigma_mm
+                    aff, aff @ m, axis, thickness, sigma_mm
                 )
                 block = continuous_gaussian.projector(points[keep], shape, precision, scale, cutoff)
             else:
-                block = projector(vox, m, axis, shape, settings.thickness, profile, sampling)
+                block = projector(vox, m, axis, shape, thickness, profile, sampling)
             rows.append(block)
             selected.append(vox)
         if not selected:
@@ -239,7 +241,8 @@ def refine_volume(settings, *, projections=None):
                 obs, cover = projections.stacks[st["path"]]
             else:
                 obs, cover = project_stack(
-                    img, shape, aff, transport=guide_transport, poses=poses.get(st["path"])
+                    img, shape, aff, transport=guide_transport, poses=poses.get(st["path"]),
+                    accepted_slices=st.get("usable_slices"),
                 )
             coverage += np.clip(cover, 0, 1)
             if settings.directional <= 0:

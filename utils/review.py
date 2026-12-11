@@ -1,6 +1,7 @@
 """Compare unblurred output and slab predictions to corresponding native planes."""
 
 import json
+from textwrap import fill
 import matplotlib
 
 matplotlib.use("Agg")
@@ -9,12 +10,45 @@ import nibabel as nib
 import numpy as np
 from scipy.ndimage import label, map_coordinates, spline_filter
 from src import continuous_gaussian
+from .acquisition import slice_profile_factor, usable_slices
 
 
 def sample(coeff, transform, pts):
     """Sample spline coefficients on a plane mapped into the output grid."""
     xyz = transform[:3, :3] @ pts.reshape(3, -1) + transform[:3, 3:4]
     return map_coordinates(coeff, xyz, order=3, prefilter=False).reshape(pts.shape[1:])
+
+
+def write_input_qc_review(case, report, out):
+    """Show a small selection of flagged planes with the same window per stack."""
+    rows = []
+    for view, stack in report["stacks"].items():
+        flagged = [s for s in stack["slices"] if set(s["flags"]) - {"empty_edge"}]
+        if flagged:
+            flagged.sort(key=lambda s: (
+                set(s["flags"]) <= {"foreground_at_border"}, s["index"]
+            ))
+            rows.append((view, stack, flagged[:6]))
+    if not rows:
+        return
+    cols = max(len(flags) for _, _, flags in rows)
+    fig, axes = plt.subplots(
+        len(rows), cols, squeeze=False, figsize=(2.4 * cols, 2.9 * len(rows)),
+        layout="constrained",
+    )
+    for row, (view, stack, flags) in enumerate(rows):
+        data = nib.load(case / stack["path"]).get_fdata(dtype=np.float32)
+        vmax = np.percentile(data[data > 0], 98)
+        for column, ax in enumerate(axes[row]):
+            ax.set_axis_off()
+            if column < len(flags):
+                record = flags[column]
+                plane = np.take(data, record["index"], axis=stack["thick_axis"])
+                ax.imshow(plane.T, cmap="gray", origin="lower", vmin=0, vmax=vmax)
+                codes = ", ".join(f.replace("_", " ") for f in record["flags"])
+                ax.set_title(f"{view} · {record['index']}\n{fill(codes, width=32)}", fontsize=8)
+    fig.savefig(out, dpi=110, bbox_inches="tight", pad_inches=0.12)
+    plt.close(fig)
 
 
 def write_review(settings):
@@ -48,14 +82,14 @@ def write_review(settings):
         img = nib.load(settings.case / s["path"])
         src = img.get_fdata(dtype=np.float32)
         ax = np.argmax(nib.affines.voxel_sizes(img.affine))
+        thickness = slice_profile_factor(s, settings.thickness)
         k = int(np.round((src.shape[ax] - 1) * settings.fraction))
+        acquired = usable_slices(src, ax, s.get("usable_slices"))
+        acquired = [i for i in acquired if np.any(np.take(src, i, axis=ax) > 0)]
+        if not acquired:
+            raise ValueError(f"No usable positive intensities in {s['path']}")
+        k = min(acquired, key=lambda i: abs(i - k))
         stack = np.take(src, k, axis=ax)
-        if not np.any(stack > 0):
-            acquired = np.flatnonzero(np.any(src > 0, axis=tuple(d for d in range(3) if d != ax)))
-            if not acquired.size:
-                raise ValueError(f"No positive intensities in {s['path']}")
-            k = int(acquired[np.argmin(abs(acquired - k))])
-            stack = np.take(src, k, axis=ax)
         pts = np.insert(np.indices(stack.shape, dtype=float), ax, k, axis=0)
         mask = stack > 0
         # Use legacy masks when available, or localize the plot from native
@@ -120,16 +154,16 @@ def write_review(settings):
                                              cutoff).reshape(stack.shape)
 
                 thin = render_plane(0).clip(0)
-                slab = render_plane(settings.thickness)
+                slab = render_plane(thickness)
                 mid = render_plane(0, 0.5).clip(0) if settings.detail else None
             else:
                 thin = sample(coeff, trans, pts)
                 if getattr(settings, "profile", "gaussian") == "box":
-                    offsets = np.linspace(-0.5, 0.5, 17) * settings.thickness
+                    offsets = np.linspace(-0.5, 0.5, 17) * thickness
                     w = np.ones_like(offsets)
                 else:
-                    offsets = np.linspace(-1.25, 1.25, 17) * settings.thickness
-                    w = np.exp(-0.5 * (offsets * 2.35482 / settings.thickness) ** 2)
+                    offsets = np.linspace(-1.25, 1.25, 17) * thickness
+                    w = np.exp(-0.5 * (offsets * 2.35482 / thickness) ** 2)
                 slab = np.zeros_like(thin)
                 for off, weight in zip(offsets, w / w.sum()):
                     coords = pts.copy()
@@ -164,7 +198,8 @@ def write_review(settings):
             if col == 0:
                 axp.set_ylabel(s["path"].split("_")[0] + f"  {k}")
     fig.suptitle(
-        settings.case.name + "   |   native pixel coordinates   |   matched brain window"
+        getattr(settings, "case_name", settings.case.name)
+        + "   |   native pixel coordinates   |   matched brain window"
     )
     fig.tight_layout()
     settings.out.parent.mkdir(exist_ok=True, parents=True)

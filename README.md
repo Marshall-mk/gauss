@@ -46,6 +46,14 @@ For a native Hydra manifest, use `--case path/to/subject`. For an existing FOV p
 
 Before reconstruction, verify that the stacks come from the same subject and T2 contrast, their affines agree with the acquisition geometry, and the target anatomy is covered by the different views. Use the original in-plane samples and the acquisition's slice thickness and centre-to-centre spacing when setting the slab profile. Inspect for clipped anatomy, missing slices, motion and ghosting. Use bias correction on stacks with visible smooth shading, and check the corrected images on a matched intensity window. Fusion and refinement already handle intensity matching across stacks.
 
+### NIfTI input checks
+
+Pass `--qc-only` with your usual input arguments and a fresh output directory to inspect the stacks before reconstruction. The report lists voxel spacings, registered stack angles, header warnings and per-slice flags. With slice poses enabled, it adds held-out cross-view errors and the number of contributing samples and lines. The QC thumbnails show a selection of flagged planes when review is enabled.
+
+Set `input_qc.axial.slice_thickness_mm` (and the equivalent coronal or sagittal key) to supply a stack’s slice profile width. The next source is `SliceThickness` in a JSON file beside the NIfTI. If neither is available, the stage-specific profile factors in the config apply. The NIfTI affine supplies centre spacing. A slice deleted before conversion can be invisible in a regular NIfTI grid.
+
+Slice flags are advisory. To exclude a confirmed bad plane, use an override such as `--set 'input_qc.coronal.exclude_slices=[6, 12]'`. These are zero-based indices in the prepared native stack, as printed in `input_qc.json`. Empty and excluded planes supply no pose or refinement measurements. Fusion uses a tapered, linearly interpolated initializer across gaps. `input_qc.enabled: false` skips the report and thumbnails.
+
 On this cluster the tested resource request was six CPU cores and 48 GB RAM. Run from the repository root.
 
 The default initializer uses local Fourier fusion with slice transport. It reuses the transported projections when building the refinement guide. For a faster fit, set `refinement.cg_steps: 12` and review the halfway sections. Set `fusion.reuse_projections: false` to recompute the projections and reduce memory use.
