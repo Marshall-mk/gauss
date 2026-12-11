@@ -1,0 +1,16 @@
+__pycache__/
+src/.gaussian_kernel.so
+*.pyc
+runs/
+data/
+*.nii.gz
+gh_samples_*.pt
+logs/
+.research_archive/
+.pytest_cache/
+figs/
+*.npz
+*.pt
+cluster
+tests
+docs

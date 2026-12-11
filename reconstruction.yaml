@@ -1,0 +1,42 @@
+# Three native, approximately orthogonal T2 stacks of the same subject.
+# Paths below are relative to this YAML file.
+native_stacks: []          # [axial.nii.gz, coronal.nii.gz, sagittal.nii.gz] — first stack is fixed in union mode
+reference_grid: null      # null | isotropic NIfTI path — union grid or fixed image and exact output grid
+out: runs/reconstructed/my_case  # path to a new output directory
+device: cpu                # cpu | cuda — CUDA runs slice-pose fitting, projection geometry, and Fourier fusion
+output:
+  dtype: int8             # int8 | float32 — int8 uses signed codes with NIfTI intensity scaling
+  save_initial: false     # true | false — save the fused volume used to initialize refinement
+rigid_registration:
+  enabled: true          # true | false — estimate one rigid transform per stack or use the supplied affines
+slice_pose:
+  enabled: true          # true | false — fit residual rigid motion slice by slice or use the stack geometry
+  profile_factor: 0.75   # positive float — nominal FWHM divided by slice interval for intersection matching
+  steps: 100             # integer >= 0 — slice-pose optimization steps, 0 keeps the starting poses
+  lr: 0.06               # positive float — Adam learning rate for slice-pose fitting
+  pose_penalty: 0.00065  # nonnegative float — penalty on the size of slice-pose corrections
+fusion:
+  mm: 0.78125            # positive float in mm — isotropic spacing when reference_grid is null
+  method: fourier        # fourier | mean — local Fourier fusion or registered coverage-weighted mean
+  transport: true        # true | false — use symmetric inter-slice flow for Fourier fusion
+  reuse_projections: true  # true | false — reuse initial stack projections if the refinement guide matches
+  block: 32              # even integer >= 2 — Fourier block width in output voxels, with 50% overlap
+  ridge: 0.035           # nonnegative float — high-frequency penalty in Fourier fusion
+  thickness: 0.8         # positive float — Fourier prior FWHM divided by native slice interval
+refinement:
+  thickness: 0.75        # positive float — Gaussian FWHM or box width divided by native slice interval
+  profile: gaussian      # gaussian | box — through-plane slice profile
+  sampling: linear       # linear | quadratic | continuous — continuous uses analytic Gaussian integration and requires gaussian
+  # gaussian_cutoff: 5.5  # finite float >= 4 — Gaussian standard deviations retained in continuous mode
+  directional: 0.18      # nonnegative float — weight of the projected in-plane edge guide, 0 disables it
+  guide_transport: true  # true | false — use inter-slice flow for the edge guide or cubic projections
+  reg: 0.035             # nonnegative float — robust spatial first-difference penalty
+  coverage_reg: 0.0      # nonnegative float — extra smoothing where fewer stacks overlap, 0 disables it
+  anchor: 0.008          # positive float — quadratic penalty for departing from the initial volume
+  irls_steps: 3          # positive integer — number of robust weighting and solve passes
+  detail_weight: 1.5     # nonnegative float — native in-plane gradient loss after slab integration, 0 disables it
+  cg_steps: 24           # positive integer — conjugate-gradient iteration cap per pass, 12 is a tested faster setting
+review:
+  enabled: true          # true | false — write review images
+  fractions: [0.32, 0.5, 0.68]  # list of slice positions from 0 to 1 — [] skips review images
+  detail: true           # true | false — add close-up and halfway-slice views
