@@ -7,6 +7,8 @@ device: cpu                # cpu | cuda — CUDA runs slice-pose fitting, projec
 output:
   dtype: int8             # int8 | float32 — int8 uses signed codes with NIfTI intensity scaling
   save_initial: false     # true | false — save the fused volume used to initialize refinement
+bias_field:
+  enabled: false          # true | false — correct smooth intensity shading in each native stack with N4
 rigid_registration:
   enabled: true          # true | false — estimate one rigid transform per stack or use the supplied affines
 slice_pose:

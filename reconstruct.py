@@ -22,7 +22,7 @@ from src.fusion import (
 )
 from src.refinement import refine_volume
 from src.registration import estimate_slice_poses
-from utils.prepare import prepare_native_stacks, restore_native_sampling
+from utils.prepare import correct_prepared_case_bias, prepare_native_stacks, restore_native_sampling
 
 DEFAULT_CONFIG = Path(__file__).with_name("reconstruction.yaml")
 
@@ -132,15 +132,16 @@ def main():
         cfg["native_stacks"] = [str(path.expanduser().resolve()) for path in args.native_stacks]
     if args.reference_grid:
         cfg["reference_grid"] = str(args.reference_grid.expanduser().resolve())
-    for stage in ("rigid_registration", "slice_pose", "review"):
+    for stage in ("bias_field", "rigid_registration", "slice_pose", "review"):
         stage_cfg = cfg.setdefault(stage, {})
         if not isinstance(stage_cfg, dict) or not isinstance(
-            stage_cfg.setdefault("enabled", True), bool
+            stage_cfg.setdefault("enabled", stage != "bias_field"), bool
         ):
             parser.error(f"{stage} must be a mapping with a boolean enabled setting")
     rigid_cfg = cfg["rigid_registration"]
     slice_pose_cfg = cfg["slice_pose"]
     review_cfg = cfg["review"]
+    bias_field = cfg["bias_field"]["enabled"]
     if slice_pose_cfg["enabled"]:
         defaults = dict(profile_factor=0.75, steps=100, lr=0.06, pose_penalty=0.00065)
         for name, value in defaults.items():
@@ -206,18 +207,22 @@ def main():
     # a complete run. Prepared inputs and the temporary prior are discarded.
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".svr-") as tmp:
         work = Path(tmp)
-        if source_case is None:
-            case = work / "native"
-            try:
+        try:
+            if source_case is None:
+                case = work / "native"
                 prepare_native_stacks(
                     paths, case, fusion_cfg.get("mm"), reference_grid=reference,
-                    rigid_registration=rigid_cfg["enabled"],
+                    rigid_registration=rigid_cfg["enabled"], bias_field=bias_field,
                 )
-            except (ImportError, OSError, RuntimeError, ValueError) as exc:
-                parser.error(str(exc))
-        elif raw:
-            restore_native_sampling(case, raw.resolve(), work / "native")
-            case = work / "native"
+            else:
+                if raw:
+                    restore_native_sampling(case, raw.resolve(), work / "native")
+                    case = work / "native"
+                if bias_field:
+                    correct_prepared_case_bias(case, work / "corrected")
+                    case = work / "corrected"
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
         manifest = json.loads((case / "manifest.json").read_text())
         axes = []
         for stack in manifest["stacks"]:

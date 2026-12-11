@@ -1,8 +1,6 @@
 # Gaussian MRI stack reconstruction
 
-[Visual guide to Gauss Hydra and Hydra-INR v2](docs/PIPELINE_GUIDE.html)
-
-Reconstruct an isotropic T2 volume from three overlapping axial, coronal and sagittal stacks. The pipeline estimates slice poses, fits native intensities and in-plane edges, and exports a signed Gaussian amplitude lattice and a NIfTI volume. The tested adult cohort used 0.78125 mm in-plane sampling and 5 mm slice intervals.
+Reconstruct an isotropic volume from available anisotropic clinical stacks. The pipeline estimates slice poses, fits native intensities and in-plane edges, and exports a signed Gaussian amplitude lattice and a NIfTI volume.
 
 ## Read the code
 
@@ -35,8 +33,9 @@ python3 reconstruct.py \
 
 With `reference_grid: null`, the output is the axis-aligned RAS bounding grid of all three stack extents at `fusion.mm` spacing. When rigid registration is enabled, the first stack is fixed and rigid registration aligns the other two. With `reference_grid: path/to/isotropic.nii.gz`, the output takes the reference's exact shape and affine. Supply a reference with usable intensities if it will serve as the fixed image for rigid registration.
 
-Three stages have independent switches in the YAML.
+Four stages have independent switches in the YAML.
 
+- `bias_field.enabled: true` estimates a smooth 3D N4 correction independently for each native stack before alignment. The fit uses an automatic foreground mask and applies the field on the native voxel grid. The review uses the corrected intensities when this step is enabled.
 - `rigid_registration.enabled: false` uses the supplied stack affines. Use it for stacks already in a common world frame, including the reference frame if you supply a reference.
 - `slice_pose.enabled: false` fits the volume using the stack geometry directly. The `registration` section in older configs maps to `slice_pose`.
 - `review.enabled: false` skips the review PNGs.
@@ -44,6 +43,8 @@ Three stages have independent switches in the YAML.
 The solver refines the full output grid. Only native pixel centres within the grid contribute to the fit, and the prior and regularization constrain areas with limited coverage. The full-volume fit can use more memory than a brain-cropped run, especially at fine output spacing.
 
 For a native Hydra manifest, use `--case path/to/subject`. For an existing FOV prepared subject with downsampled stacks, add `--raw path/to/original_subject` to transfer the prepared rigid registration to the native data. Review slice-profile settings for acquisitions with a different thickness-to-spacing ratio.
+
+Before reconstruction, verify that the stacks come from the same subject and T2 contrast, their affines agree with the acquisition geometry, and the target anatomy is covered by the different views. Use the original in-plane samples and the acquisition's slice thickness and centre-to-centre spacing when setting the slab profile. Inspect for clipped anatomy, missing slices, motion and ghosting. Use bias correction on stacks with visible smooth shading, and check the corrected images on a matched intensity window. Fusion and refinement already handle intensity matching across stacks.
 
 On this cluster the tested resource request was six CPU cores and 48 GB RAM. Run from the repository root.
 

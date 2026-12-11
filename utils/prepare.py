@@ -3,6 +3,7 @@
 import json
 import os
 from itertools import product
+from pathlib import Path
 
 import nibabel as nib
 import numpy as np
@@ -95,18 +96,77 @@ def registration_image(image, sitk):
     """Copy a NIfTI to SimpleITK with both images using RAS world coordinates."""
     data = image.get_fdata(dtype=np.float32, caching="unchanged")
     if not np.isfinite(data).all() or np.min(data) == np.max(data):
-        raise ValueError("Registration requires finite images with varying intensities")
+        raise ValueError("Expected an image with finite, varying intensities")
     affine = image.affine
     spacing = nib.affines.voxel_sizes(affine)
     direction = affine[:3, :3] / spacing
     if not np.allclose(direction.T @ direction, np.eye(3), atol=1e-4):
-        raise ValueError("Registration requires an orthogonal image affine")
+        raise ValueError("Expected an orthogonal image affine")
     # SimpleITK's NumPy interface uses z, y, x array order.
     result = sitk.GetImageFromArray(data.T)
     result.SetSpacing(tuple(spacing))
     result.SetOrigin(tuple(affine[:3, 3]))
     result.SetDirection(tuple(direction.ravel()))
     return result
+
+
+def correct_bias_field(image, source, sitk):
+    """Fit a smooth 3D N4 field and apply it on the original voxel grid."""
+    try:
+        native = registration_image(image, sitk)
+        spacing = native.GetSpacing()
+        size = native.GetSize()
+        # Subsample fine in-plane axes for fitting and keep thick slices.
+        shrink = [max(1, min(4, round(3.0 / step), n // 8)) for step, n in zip(spacing, size)]
+        shrink[int(np.argmax(spacing))] = 1
+        sampled = sitk.Shrink(native, shrink)
+        mask = sitk.OtsuThreshold(sampled, 0, 1, 200) & (sampled > 0)
+        foreground = sitk.GetArrayViewFromImage(mask) != 0
+        if not foreground.any():
+            raise ValueError("No positive foreground for estimating a bias field")
+
+        correction = sitk.N4BiasFieldCorrectionImageFilter()
+        correction.SetNumberOfThreads(4)
+        correction.SetMaximumNumberOfIterations([40, 20])
+        # A coarse spline and two levels constrain the fit to smooth changes.
+        correction.SetNumberOfControlPoints([
+            3 + int(np.ceil(n * step / 150)) for n, step in zip(size, spacing)
+        ])
+        correction.Execute(sampled, mask)
+        sampled_field = sitk.GetArrayFromImage(correction.GetLogBiasFieldAsImage(sampled))
+        log_field = sitk.GetArrayFromImage(correction.GetLogBiasFieldAsImage(native)).T
+        # Remove the arbitrary global gain. Fusion still matches stack scales.
+        log_field -= np.median(sampled_field[foreground])
+        corrected = sitk.GetArrayViewFromImage(native).T / np.exp(log_field)
+        if not np.isfinite(corrected).all():
+            raise ValueError("Correction produced non-finite intensities")
+    except (RuntimeError, ValueError) as exc:
+        raise ValueError(f"N4 bias correction failed for {source}: {exc}") from exc
+    print(f"N4 bias correction: {source}", flush=True)
+    return nib.Nifti1Image(corrected, image.affine)
+
+
+def correct_prepared_case_bias(case, destination):
+    """Stage corrected stacks from a prepared case and preserve review mask paths."""
+    import SimpleITK as sitk
+
+    manifest = json.loads((case / "manifest.json").read_text())
+    destination.mkdir()
+    if manifest.get("grid_mask"):
+        manifest["grid_mask"] = str((case / manifest["grid_mask"]).resolve())
+    for index, stack in enumerate(manifest["stacks"]):
+        name = Path(stack["path"])
+        path = case / name
+        corrected = correct_bias_field(nib.load(path), path.name, sitk)
+        if name.is_absolute() or ".." in name.parts:
+            name = Path(str(index)) / name.name
+        staged = destination / name
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        nib.save(corrected, staged)
+        stack["path"] = str(name)
+        if stack.get("mask"):
+            stack["mask"] = str((case / stack["mask"]).resolve())
+    (destination / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
 
 def register_stack(fixed, moving, sitk):
@@ -175,7 +235,7 @@ def register_stack(fixed, moving, sitk):
 
 
 def prepare_native_stacks(paths, destination, spacing, *, reference_grid=None,
-                          rigid_registration=True):
+                          rigid_registration=True, bias_field=False):
     """Prepare the native headers and output grid, with optional rigid alignment."""
     if len(paths) != 3:
         raise ValueError("Supply three native stacks")
@@ -186,6 +246,11 @@ def prepare_native_stacks(paths, destination, spacing, *, reference_grid=None,
     axes = [int(np.argmax(step)) for step in spacings]
     if sorted(axes) != [0, 1, 2]:
         raise ValueError("Expected three native views with different thick axes")
+    if rigid_registration or bias_field:
+        import SimpleITK as sitk
+
+    if bias_field:
+        images = [correct_bias_field(image, path.name, sitk) for path, image in zip(paths, images)]
     reference = nib.load(reference_grid) if reference_grid else images[0]
     if reference_grid:
         if len(reference.shape) != 3 or min(reference.shape) < 4:
@@ -195,8 +260,6 @@ def prepare_native_stacks(paths, destination, spacing, *, reference_grid=None,
         if not np.allclose(basis.T @ basis, np.eye(3) * scale2, rtol=1e-5, atol=1e-5):
             raise ValueError("reference_grid must have an isotropic, orthogonal affine")
     if rigid_registration:
-        import SimpleITK as sitk
-
         fixed = registration_image(reference, sitk)
 
     destination.mkdir()
