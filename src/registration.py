@@ -34,6 +34,10 @@ class Intersections:
         def tensor(a):
             return torch.as_tensor(np.array(a), dtype=torch.float32, device=device)
 
+        cuda = device != "cpu"
+        if cuda:
+            from .cuda_ops import full_precision, gaussian_filter as cuda_blur, percentile
+            full_precision()
         manifest = json.loads((case / "manifest.json").read_text())
         self.stacks = []
         for st in manifest["stacks"]:
@@ -50,8 +54,13 @@ class Intersections:
             mid = (np.array(vol.shape[:2]) - 1) / 2
             centre = im.affine[:3, 3] + dirs[:, :2] @ mid
             pivots = centre + np.arange(vol.shape[2])[:, None] * dirs[:, 2]
-            signal = (vol > 0) & mask
-            vol /= max(np.percentile(vol[signal], 98), 1e-6)
+            if cuda:
+                vol = tensor(vol)
+                signal = (vol > 0) & torch.as_tensor(mask, device=device)
+                vol /= percentile(vol[signal], 98).clamp_min(1e-6).float()
+            else:
+                signal = (vol > 0) & mask
+                vol /= max(np.percentile(vol[signal], 98), 1e-6)
             self.stacks.append(
                 dict(
                     name=st["path"],
@@ -83,8 +92,12 @@ class Intersections:
                 / 2.35482
                 / s["sp"][:2]
             )
-            img = gaussian_filter(s["vol"], [*sig, 0])
-            self.profiles[i, j] = tensor(img.transpose(2, 0, 1).copy())[:, None]
+            if cuda:
+                img = cuda_blur(s["vol"], [*sig, 0])
+                self.profiles[i, j] = img.permute(2, 0, 1).contiguous()[:, None]
+            else:
+                img = gaussian_filter(s["vol"], [*sig, 0])
+                self.profiles[i, j] = tensor(img.transpose(2, 0, 1).copy())[:, None]
         for s in self.stacks:
             s["basis"] = tensor(s["basis"])
             s["scale"] = s["mid"] * tensor(s["sp"][:2])

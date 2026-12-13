@@ -3,7 +3,7 @@
 native_stacks: []          # [axial.nii.gz, coronal.nii.gz, sagittal.nii.gz] — first stack is fixed in union mode
 reference_grid: null      # null | isotropic NIfTI path — union grid or fixed image and exact output grid
 out: runs/reconstructed/my_case  # path to a new output directory
-device: cpu                # cpu | cuda — CUDA runs slice-pose fitting, projection geometry, and Fourier fusion
+device: cpu                # cpu | cuda — CUDA runs slice poses, fusion, slab fitting, and synthesis
 output:
   dtype: int8             # int8 | float32 — int8 uses signed codes with NIfTI intensity scaling
   save_initial: false     # true | false — save the fused volume used to initialize refinement
@@ -32,6 +32,7 @@ fusion:
   mm: 0.78125            # positive float in mm — isotropic spacing when reference_grid is null
   method: fourier        # fourier | mean — local Fourier fusion or registered coverage-weighted mean
   transport: true        # true | false — use symmetric inter-slice flow for Fourier fusion
+  confidence_transport: false  # true | false — reweight fine detail against crossing acquisitions (Fourier with transport)
   reuse_projections: true  # true | false — reuse initial stack projections if the refinement guide matches
   block: 32              # even integer >= 2 — Fourier block width in output voxels, with 50% overlap
   ridge: 0.035           # nonnegative float — high-frequency penalty in Fourier fusion
@@ -42,12 +43,15 @@ refinement:
   sampling: linear       # linear | quadratic | continuous — continuous uses analytic Gaussian integration and requires gaussian
   # gaussian_cutoff: 5.5  # finite float >= 4 — Gaussian standard deviations retained in continuous mode
   directional: 0.18      # nonnegative float — weight of the projected in-plane edge guide, 0 disables it
+  adaptive_guide: false  # true | false — use posed native gradients to guide regularisation
+  tensor_strength: 0.65  # float in [0, 1) — maximum relaxation across measured boundaries
   guide_transport: true  # true | false — use inter-slice flow for the edge guide or cubic projections
   reg: 0.035             # nonnegative float — robust spatial first-difference penalty
   coverage_reg: 0.0      # nonnegative float — extra smoothing where fewer stacks overlap, 0 disables it
   anchor: 0.008          # positive float — quadratic penalty for departing from the initial volume
   irls_steps: 3          # positive integer — number of robust weighting and solve passes
   detail_weight: 1.5     # nonnegative float — native in-plane gradient loss after slab integration, 0 disables it
+  preconditioner: legacy  # legacy | jacobi — exact measurement diagonal for linear/quadratic sampling
   cg_steps: 24           # positive integer — conjugate-gradient iteration cap per pass, 12 is a tested faster setting
 review:
   enabled: true          # true | false — write review images

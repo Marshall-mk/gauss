@@ -112,7 +112,7 @@ def main():
                         help="Prepare stacks and write input QC without reconstructing")
     parser.add_argument(
         "--device", choices=("cpu", "cuda"),
-        help="Device for pose estimation, projection coordinates and Fourier fusion",
+        help="Device for reconstruction (preparation and file I/O run on CPU)",
     )
     parser.add_argument(
         "--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE",
@@ -176,11 +176,25 @@ def main():
     fusion_cfg = cfg["fusion"]
     if fusion_cfg.get("method", "fourier") not in ("fourier", "mean"):
         parser.error("fusion.method must be fourier or mean")
+    confidence = fusion_cfg.setdefault("confidence_transport", False)
+    adaptive = refinement_cfg.setdefault("adaptive_guide", False)
+    if not isinstance(confidence, bool) or not isinstance(adaptive, bool):
+        parser.error("confidence_transport and adaptive_guide must be true or false")
+    strength = refinement_cfg.setdefault("tensor_strength", 0.65)
+    if type(strength) not in (int, float) or not 0 <= strength < 1:
+        parser.error("refinement.tensor_strength must be between 0 inclusive and 1 exclusive")
+    if confidence and (not fusion_cfg["transport"] or fusion_cfg.get("method", "fourier") != "fourier"):
+        parser.error("confidence_transport requires Fourier fusion with transport enabled")
     if refinement_cfg.get("profile", "gaussian") not in ("gaussian", "box"):
         parser.error("refinement.profile must be gaussian or box")
     sampling = refinement_cfg.get("sampling", "linear")
     if sampling not in ("linear", "quadratic", "continuous"):
         parser.error("refinement.sampling must be linear, quadratic or continuous")
+    preconditioner = refinement_cfg.setdefault("preconditioner", "legacy")
+    if preconditioner not in ("legacy", "jacobi"):
+        parser.error("refinement.preconditioner must be legacy or jacobi")
+    if sampling == "continuous" and preconditioner == "jacobi":
+        parser.error("Jacobi is available for linear and quadratic sampling")
     if sampling == "continuous" and refinement_cfg.get("profile", "gaussian") != "gaussian":
         parser.error("Continuous sampling requires refinement.profile: gaussian")
     if sampling == "continuous":
@@ -207,11 +221,14 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         parser.error(f"Choose a new output directory ({out} already exists)")
-    if sampling == "continuous" and not args.qc_only:
+    if sampling == "continuous" and device == "cpu" and not args.qc_only:
         try:
             load_kernel()
         except (OSError, RuntimeError) as exc:
             parser.error(str(exc))
+    if device == "cuda" and not args.qc_only:
+        from src.cuda_ops import full_precision
+        full_precision()
     # Stage all generated files beside the output so the final rename publishes
     # a complete run. Prepared inputs and the temporary prior are discarded.
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".svr-") as tmp:
@@ -322,24 +339,31 @@ def main():
         )
         prior_dir = work / "prior"
         prior_path = prior_dir / INITIAL_VOLUME_NAME
-        projections = initialize_volume(
-            SimpleNamespace(case=case, out=prior_dir, pose=pose_path, device=device, **fusion_cfg),
+        fusion = SimpleNamespace(case=case, out=prior_dir, pose=pose_path, device=device, **fusion_cfg)
+        initialized = initialize_volume(
+            fusion,
             keep_projections=keep_projections,
+            keep_prior=device == "cuda",
         )
+        projections, prior_tensor = initialized if device == "cuda" else (initialized, None)
         refine_volume(
             SimpleNamespace(
                 case=case,
                 out=result,
                 output_dtype=output_dtype,
+                device=device,
                 prior=prior_path,
                 pose=pose_path,
                 **cfg["refinement"],
             ),
             projections=projections,
+            prior_tensor=prior_tensor,
+            transport_fusion=fusion if confidence else None,
         )
+        del initialized, projections, prior_tensor
         if save_initial:
             initial_output = result / INITIAL_VOLUME_NAME
-            # Refinement always reads the float32 prior. Quantize only the export.
+            # Quantize only the export. Both fit paths use a float32 prior.
             if output_dtype == "float32":
                 prior_path.rename(initial_output)
             else:
@@ -351,6 +375,7 @@ def main():
             review_source = result / (
                 "gaussians.npz" if sampling == "continuous" else RECONSTRUCTION_NAME
             )
+            method_cache = {}
             for fraction in review_cfg["fractions"]:
                 for detail in ([False, True] if review_cfg["detail"] else [False]):
                     suffix = "_detail" if detail else ""
@@ -365,8 +390,10 @@ def main():
                             detail=detail,
                             thickness=refinement_cfg["thickness"],
                             profile=refinement_cfg.get("profile", "gaussian"),
+                            device=device,
                             out=result / f"review_{fraction}{suffix}.png",
-                        )
+                        ),
+                        method_cache=method_cache,
                     )
         result.rename(out)
     print(f"Reconstruction after input preparation: {perf_counter() - started:.1f}s", flush=True)

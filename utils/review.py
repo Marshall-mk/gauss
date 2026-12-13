@@ -16,7 +16,13 @@ from .acquisition import slice_profile_factor, usable_slices
 def sample(coeff, transform, pts):
     """Sample spline coefficients on a plane mapped into the output grid."""
     xyz = transform[:3, :3] @ pts.reshape(3, -1) + transform[:3, 3:4]
-    return map_coordinates(coeff, xyz, order=3, prefilter=False).reshape(pts.shape[1:])
+    if isinstance(coeff, np.ndarray):
+        return map_coordinates(coeff, xyz, order=3, prefilter=False).reshape(pts.shape[1:])
+    import torch
+    from src.cuda_ops import cubic_samples
+
+    xyz = torch.as_tensor(xyz.reshape(pts.shape), device=coeff.device)
+    return cubic_samples(coeff, xyz, dtype=coeff.dtype, mode="constant")
 
 
 def write_input_qc_review(case, report, out):
@@ -51,12 +57,22 @@ def write_input_qc_review(case, report, out):
     plt.close(fig)
 
 
-def write_review(settings):
+def write_review(settings, *, method_cache=None):
     """Compare the native acquisition with thin, slab and halfway views."""
     manifest = json.loads((settings.case / "manifest.json").read_text())
     poses = json.loads(settings.pose.read_text())["transforms"] if settings.pose else {}
+    device = getattr(settings, "device", "cpu")
+    cuda = device != "cpu"
+    if cuda:
+        import torch
+        from src.cuda_ops import spline_coefficients
+        from src.cuda_projector import continuous_projector
     methods = []
+    cache = {} if method_cache is None else method_cache
     for spec in settings.methods:
+        if spec in cache:
+            methods.append(cache[spec])
+            continue
         name, path = spec.split("=", 1)
         if path.endswith(".npz"):
             with np.load(path) as model:
@@ -64,17 +80,21 @@ def write_review(settings):
                     raise ValueError("Direct Gaussian review requires a continuous fit")
                 parameters = tuple(float(model[key]) for key in
                                    ("sigma_mm", "gaussian_cutoff", "normalization"))
-                methods.append((name, model["affine"], model["amplitude"], parameters))
-            continue
-        img = nib.load(path)
-        methods.append(
-            (
-                name,
-                img.affine,
-                spline_filter(img.get_fdata(dtype=np.float32), output=np.float32),
-                None,
-            )
-        )
+                values = model["amplitude"]
+                if cuda:
+                    values = torch.as_tensor(values, device=device)
+                method = (name, model["affine"], values, parameters)
+        else:
+            img = nib.load(path)
+            values = img.get_fdata(dtype=np.float32)
+            if cuda:
+                values = spline_coefficients(torch.as_tensor(values, device=device),
+                                             torch.float32, mode="mirror")
+            else:
+                values = spline_filter(values, output=np.float32)
+            method = (name, img.affine, values, None)
+        cache[spec] = method
+        methods.append(method)
     cols = 1 + (3 if settings.detail else 2) * len(methods)
     fig, axes = plt.subplots(3, cols, figsize=(3 * cols, 8.8), squeeze=False)
     brain = nib.load(settings.case / manifest["grid_mask"]) if manifest.get("grid_mask") else None
@@ -150,8 +170,13 @@ def write_review(settings):
                     )
                     points = nib.affines.apply_affine(trans, pts.reshape(3, -1).T)
                     points += shift * trans[:3, ax]
+                    if cuda:
+                        points = torch.as_tensor(points, device=device)
+                        slabs = [continuous_projector(block, coeff.shape, precision, scale, cutoff)
+                                 .mv(coeff.ravel()) for block in points.split(4096)]
+                        return torch.cat(slabs).reshape(stack.shape)
                     return continuous_gaussian.render(coeff, points, precision, scale,
-                                             cutoff).reshape(stack.shape)
+                                                      cutoff).reshape(stack.shape)
 
                 thin = render_plane(0).clip(0)
                 slab = render_plane(thickness)
@@ -164,7 +189,7 @@ def write_review(settings):
                 else:
                     offsets = np.linspace(-1.25, 1.25, 17) * thickness
                     w = np.exp(-0.5 * (offsets * 2.35482 / thickness) ** 2)
-                slab = np.zeros_like(thin)
+                slab = torch.zeros_like(thin) if cuda else np.zeros_like(thin)
                 for off, weight in zip(offsets, w / w.sum()):
                     coords = pts.copy()
                     coords[ax] += off
@@ -173,6 +198,10 @@ def write_review(settings):
                     between = pts.copy()
                     between[ax] += 0.5
                     mid = sample(coeff, trans, between)
+            if cuda:
+                thin, slab = thin.cpu().numpy(), slab.cpu().numpy()
+                if settings.detail:
+                    mid = mid.cpu().numpy()
             l, h = np.percentile(slab[mask], [1, 99.5])
             scale = (hi - lo) / max(h - l, 1e-8)
             panels += [

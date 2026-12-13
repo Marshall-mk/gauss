@@ -12,5 +12,7 @@ figs/
 *.npz
 *.pt
 cluster
-tests
+tests/*
+!tests/test_cuda.py
+!tests/test_anatomy.py
 docs

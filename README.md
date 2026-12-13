@@ -64,7 +64,7 @@ The refinement options `profile`, `sampling`, and `coverage_reg` expose acquisit
 
 Set `refinement.sampling: continuous` and `refinement.profile: gaussian` to fit the continuous Gaussian amplitudes through the analytic slice profile. The slice model integrates through the native pixel centre along its registered slice axis. It uses the configured FWHM and assumes a point sample in plane. Review sheets render the thin sections and predicted slabs from the fitted amplitudes. The solver skips weights beyond 5.5 standard deviations by default to keep the sparse matrices practical. `refinement.gaussian_cutoff` controls this numerical cutoff.
 
-Continuous mode uses more RAM and compiles a small C++ kernel. On a cluster image without a compiler, build it on a compatible login host before submitting:
+CPU continuous mode uses more RAM and compiles a small C++ kernel. On a cluster image without a compiler, build it on a compatible login host before submitting:
 
 ```bash
 c++ -O3 -std=c++11 -shared -fPIC src/gaussian_kernel.cpp -o src/.gaussian_kernel.so
@@ -75,9 +75,30 @@ GPU=0 CPU=6 MEM=48G bash cluster/submit.sh svr-mycase reconstruct.py \
   --config my_case.yaml --out runs/my_case
 ```
 
+### Experimental detail preservation
+
+Both options are off by default. Use either one independently or enable both.
+
+```bash
+python3 reconstruct.py --config my_case.yaml --out runs/detail --device cuda \
+  --set fusion.confidence_transport=true \
+  --set refinement.adaptive_guide=true \
+  --set refinement.tensor_strength=0.65
+```
+
+**[Confidence-aware transport](src/confidence.py)** requires Fourier fusion with transport enabled. A first Fourier volume supplies the intensity calibration and residuals. The algorithm splits each native plane with a 1.2-pixel Gaussian and proposes replacing only the fine band of the blend with either warped endpoint. Flow consistency, signed gradient agreement and the change in projected squared error on the other stacks determine local weights. The score uses the configured fitting projector and its adjoint. A second Fourier pass fuses the corrected stack projections. This second volume is the saved initializer when requested. With a transported refinement guide, low confidence also reduces the weight of unreliable gradient targets. The two passes cost additional time and memory.
+
+**[Adaptive anatomical guidance](src/anatomy.py)** rotates the native in-plane gradients using each slice pose, backprojects them separately by view and accumulates their local 3D structure tensor. The tensor relaxes spatial and guide penalties across supported boundaries. Tangential smoothing remains strongest. The solver includes mixed derivatives and their contribution to the preconditioner. The tensor is fixed throughout the fit and the robust weights update between PCG solves. Set `refinement.tensor_strength` in [0, 1) to control the maximum relaxation. Zero leaves the original weights unchanged.
+
+Both options change the prior and retain the native measurement loss. Inspect the thin midpoints and consecutive slices for stronger bands, grain or displaced edges. More consistent contrast alone cannot establish recovered anatomy. Keep the two options disabled when reproducing the original baseline.
+
 ### CUDA acceleration
 
-Set `device: cuda` in the config or pass `--device cuda` with a CUDA-enabled PyTorch installation. CUDA runs slice-pose fitting, the coordinate calculations for projecting posed stacks, and the batched block FFTs. Cubic interpolation, inter-slice flow, sparse slab fitting and export run on CPU. Both devices use the same slice model, regularization and solver budget.
+Set `device: cuda` or pass `--device cuda` with a CUDA-enabled PyTorch installation. CUDA runs residual slice-pose fitting, inter-slice flow and cubic resampling, Fourier or mean fusion, sparse slab construction, the matched forward and adjoint, native-gradient fitting, preconditioned CG, and Gaussian synthesis. Both linear and quadratic lattice sampling and continuous Gaussian integration use the same objective on CPU and CUDA. Large continuous fits can rebuild sparse blocks on the GPU to bound the amount of cached weights.
+
+Reconstruction uses float32 for the signal and sparse weights, with double precision for the reference geometry, interpolation, and analytic Gaussian calculations. TensorFloat32 is disabled. N4 correction, initial stack registration, input checks, file encoding, and figure layout run on the host.
+
+The default `refinement.preconditioner: legacy` uses the original backprojected weights. For linear and quadratic sampling, `--set refinement.preconditioner=jacobi` uses the diagonal of the weighted normal equations, including the native-gradient term. It can reduce CG iterations and adds work when assembling each diagonal. The objective, CG tolerance, and regularisation are the same. Keep the solver budget and compare residuals and native views when evaluating this option.
 
 ```bash
 GPU=1 CPU=6 MEM=48G bash cluster/submit.sh svr-mycase-cuda reconstruct.py \
